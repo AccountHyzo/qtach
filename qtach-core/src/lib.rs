@@ -11,4 +11,5 @@ pub mod hidraw;
 pub mod link;
 pub mod buds;
 pub mod micsync;
+pub mod model;
 pub mod protocol;

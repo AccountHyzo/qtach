@@ -453,7 +453,7 @@ impl Bridge {
         self.tray(move |t| t.link = info);
         self.ui(move |w| {
             w.set_link_via(ui_info.as_ref().map_or("", |i| i.link.label()).into());
-            w.set_no_controls_note(ui_info.as_ref().map_or("", |i| i.note).into());
+            w.set_no_controls_note(ui_info.as_ref().map_or("", |i| i.note()).into());
             if !hid_connected {
                 // Only BlueZ knows a battery level without the HID session.
                 let bt = ui_info.and_then(|i| i.bt_battery);
@@ -541,7 +541,7 @@ fn link_watcher(hs: Arc<Headset>, bridge: Arc<Bridge>, kick: mpsc::Receiver<()>)
                 Err(e) => warn!("audio: dongle card: {e}"),
             }
         }
-        if let Some(prefix) = info.as_ref().and_then(|i| i.audio) {
+        if let Some(prefix) = info.as_ref().and_then(|i| i.audio()) {
             if audio::set_active(prefix) {
                 info!("audio: sliders follow {prefix}");
                 let nodes = audio::list_nodes();
