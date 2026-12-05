@@ -3,6 +3,7 @@
 
 pub mod alerts;
 pub mod audio;
+pub mod battery;
 pub mod commands;
 pub mod config;
 pub mod device;

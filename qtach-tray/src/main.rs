@@ -14,14 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use log::{info, warn};
-use qtach_core::alerts::LowBatteryAlerter;
+use qtach_core::alerts::DeviceAlerts;
 use qtach_core::audio;
+use qtach_core::battery::{self, Battery, Source};
 use qtach_core::commands::{self, Sidetone};
 use qtach_core::config::{self, Config, Curves};
 use qtach_core::device::{self, Headset, Listener, State};
 use qtach_core::eq;
 use qtach_core::buds::{Anc, Buds, BudsControl, BudsWatcher, EqPreset};
 use qtach_core::link::{self, Link, LinkInfo};
+use qtach_core::model;
 use qtach_core::micsync::MicMuteSync;
 use qtach_core::protocol::{Frame, Op};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -35,13 +37,11 @@ const APP_NAME: &str = "qtach";
 /// Tray state. Its menu is drawn by Plasma; only the icon is ours.
 struct Tray {
     state: State,
-    battery: Option<u8>,
-    charging: bool,
+    /// Whatever reports it: HID, earbuds or BlueZ (`battery::Sources::current`).
+    battery: Option<Battery>,
     link: Option<LinkInfo>,
     /// Reported by the headset (HID) or BlueZ; None while nothing is connected.
     name: Option<String>,
-    /// Per-bud battery for earbuds (BudsWatcher).
-    buds: Buds,
     wheel: Option<u8>,
     warn: u8,
     crit: u8,
@@ -58,7 +58,6 @@ enum UiCmd {
 
 impl Tray {
     /// A headset without the HID session (Bluetooth, or a USB model qtach can't control yet).
-    /// Only BlueZ supplies a battery level then.
     fn passive(&self) -> Option<LinkInfo> {
         self.link.clone().filter(|_| self.state != State::Connected)
     }
@@ -74,20 +73,16 @@ impl Tray {
                 Link::Usb => "USB",
                 Link::Dongle => "dongle",
             };
-            let pct = |b: Option<u8>| b.map_or("–".to_string(), |b| format!("{b}%"));
-            return match (p.bt_battery, self.buds) {
-                (_, Buds { left: None, right: None, .. }) => match p.bt_battery {
-                    Some(b) => format!("{via}, battery {b}%"),
-                    None => format!("{via}, no controls"),
-                },
-                (_, b) => format!("{via}, L {} R {}", pct(b.left), pct(b.right)),
+            return match self.battery {
+                Some(b) if b.per_bud().is_some() => format!("{via}, {}", b.describe()),
+                Some(b) => format!("{via}, battery {}", b.describe()),
+                None => format!("{via}, no controls"),
             };
         }
         match (self.state, self.battery) {
             (State::NoDongle, _) => "no connection".into(),
             (State::HeadsetOff, _) => "no connection (headset off)".into(),
-            (State::Connected, Some(b)) if self.charging => format!("battery {b}%, charging"),
-            (State::Connected, Some(b)) => format!("battery {b}%"),
+            (State::Connected, Some(b)) => format!("battery {}", b.describe()),
             (State::Connected, None) => "connected".into(),
         }
     }
@@ -101,11 +96,7 @@ impl ksni::Tray for Tray {
         format!("{}: {}", self.name(), self.status())
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let p = match self.passive() {
-            Some(bt) => bt.bt_battery,
-            None if self.state == State::Connected => self.battery,
-            None => None,
-        };
+        let p = self.battery.and_then(|b| b.lowest());
         // No headset (no dongle, or the headset is off), or a wired one that reports no
         // battery: the app icon. A connected headset whose level isn't known yet keeps the X.
         let no_headset = self.passive().is_none() && self.state != State::Connected;
@@ -113,9 +104,8 @@ impl ksni::Tray for Tray {
         if p.is_none() && (no_headset || wired) {
             return vec![icon::app()];
         }
-        let buds = self.passive().is_some() && (self.buds.online || self.buds.left.is_some() || self.buds.right.is_some());
-        if self.text && (p.is_some() || buds) {
-            let per_bud = buds.then_some((self.buds.left, self.buds.right));
+        if self.text && p.is_some() {
+            let per_bud = self.battery.and_then(|b| b.per_bud());
             return vec![icon::battery_text(p, per_bud, self.warn, self.crit)];
         }
         vec![icon::battery(p, self.warn, self.crit)]
@@ -214,7 +204,11 @@ fn drain_ui_commands() {
 struct Bridge {
     win: slint::Weak<AppWindow>,
     tray: Mutex<Option<ksni::blocking::Handle<Tray>>>,
-    alerter: Mutex<LowBatteryAlerter>,
+    alerts: Mutex<DeviceAlerts>,
+    /// Battery levels as last reported by each source; `battery_changed` shows the best one.
+    batteries: Mutex<battery::Sources>,
+    /// The model the link watcher sees (for alerts from BlueZ and the buds).
+    model: Mutex<Option<&'static model::Model>>,
     on_connect: Box<dyn Fn() + Send + Sync>,
     /// Wakes the link thread so the LINK row follows a state change right away.
     link_kick: Mutex<mpsc::Sender<()>>,
@@ -250,11 +244,13 @@ impl Listener for Bridge {
         self.tray(move |t| {
             t.state = state;
             if state != State::Connected {
-                t.battery = None;
-                t.charging = false;
                 t.wheel = None;
             }
         });
+        if state != State::Connected {
+            self.batteries.lock().unwrap().hid = None;
+            self.battery_changed(None);
+        }
         let link = match state {
             State::Connected => "LINK",
             State::HeadsetOff => "HEADSET OFF",
@@ -268,31 +264,11 @@ impl Listener for Bridge {
     }
 
     fn on_battery(&self, percent: u8, charging: bool) {
-        self.tray(move |t| {
-            t.state = State::Connected;
-            t.battery = Some(percent);
-            t.charging = charging;
-        });
-        self.ui(move |w| {
-            w.set_battery(percent as i32);
-            w.set_battery_known(true);
-            w.set_charging(charging);
-        });
+        self.tray(move |t| t.state = State::Connected);
+        let b = Battery::hid(percent, charging);
+        self.batteries.lock().unwrap().hid = Some(b);
+        self.battery_changed(Some(b));
         let _ = self.link_kick.lock().unwrap().send(()); // the cable going in or out flips the charging bit
-        if charging {
-            return; // no low-battery alerts while it charges
-        }
-        let mut a = self.alerter.lock().unwrap();
-        if let Some(t) = a.update(percent) {
-            let critical = a.is_critical(t);
-            let body = if critical {
-                format!("Battery at {percent}%. The headset will turn off soon.")
-            } else {
-                format!("Battery at {percent}%. Charge the headset soon.")
-            };
-            let name = self.name.lock().unwrap().clone().unwrap_or_else(|| APP_NAME.into());
-            notify(&format!("{name}: battery low"), &body, critical);
-        }
     }
 
     fn on_game_chat(&self, position: u8) {
@@ -443,32 +419,71 @@ fn worker(hs: Arc<Headset>, win: slint::Weak<AppWindow>, bridge: Arc<Bridge>, rx
 }
 
 impl Bridge {
+    /// Show the best battery reading everywhere, and run the low-battery alerts on `reading`
+    /// (the one that just arrived) when it is the one shown.
+    fn battery_changed(&self, reading: Option<Battery>) {
+        let current = self.batteries.lock().unwrap().current();
+        self.tray(move |t| t.battery = current);
+        self.ui(move |w| {
+            let level = current.and_then(|b| b.lowest());
+            let (left, right) = current.and_then(|b| b.per_bud()).unwrap_or((None, None));
+            w.set_battery(level.map_or(0, i32::from));
+            w.set_battery_known(level.is_some() && current.is_some_and(|b| b.per_bud().is_none()));
+            w.set_charging(current.is_some_and(|b| b.is_charging()));
+            w.set_bud_left(left.map_or(-1, i32::from));
+            w.set_bud_right(right.map_or(-1, i32::from));
+        });
+        let Some(b) = reading.filter(|r| Some(*r) == current) else { return };
+        let id = match b.source {
+            Source::Hid => model::QUANTUM_650.id,
+            _ => self.model.lock().unwrap().map_or("bluetooth", |m| m.id),
+        };
+        let alerts = self.alerts.lock().unwrap().update(id, &b);
+        let name = self.name.lock().unwrap().clone().unwrap_or_else(|| APP_NAME.into());
+        for a in alerts {
+            let (summary, body) = a.text(&name);
+            notify(&summary, &body, a.critical);
+        }
+    }
+
     fn on_link(&self, info: Option<LinkInfo>, hid_connected: bool) {
         // The HID session names the headset itself (Job::Connected); otherwise use BlueZ's name,
         // and forget the name once nothing is connected.
         if !hid_connected {
             self.set_name(info.as_ref().and_then(|i| i.name.clone()));
         }
+        *self.model.lock().unwrap() = info.as_ref().map(|i| i.model);
         let ui_info = info.clone();
         self.tray(move |t| t.link = info);
         self.ui(move |w| {
             w.set_link_via(ui_info.as_ref().map_or("", |i| i.link.label()).into());
             w.set_no_controls_note(ui_info.as_ref().map_or("", |i| i.note()).into());
-            if !hid_connected {
-                // Only BlueZ knows a battery level without the HID session.
-                let bt = ui_info.and_then(|i| i.bt_battery);
-                w.set_battery(bt.map_or(0, i32::from));
-                w.set_battery_known(bt.is_some());
-                w.set_charging(false);
-            }
         });
     }
 
+    /// BlueZ's level, checked with every link poll (it changes without a link change).
+    fn on_bluez_battery(&self, percent: Option<u8>) {
+        let b = percent.map(Battery::bluez);
+        {
+            let mut s = self.batteries.lock().unwrap();
+            if s.bluez == b {
+                return;
+            }
+            s.bluez = b;
+        }
+        self.battery_changed(b);
+    }
+
     fn on_buds(&self, buds: Buds) {
-        self.tray(move |t| t.buds = buds);
+        let b = Battery::buds(&buds);
+        let changed = {
+            let mut s = self.batteries.lock().unwrap();
+            std::mem::replace(&mut s.buds, b) != b
+        };
+        if changed {
+            self.battery_changed(b);
+        }
         self.ui(move |w| {
-            w.set_bud_left(buds.left.map_or(-1, i32::from));
-            w.set_bud_right(buds.right.map_or(-1, i32::from));
             w.set_anc_available(buds.online);
             w.set_buds_taken(buds.taken);
             w.set_anc(buds.anc.and_then(|a| Anc::ALL.iter().position(|x| *x == a)).map_or(-1, |i| i as i32));
@@ -553,6 +568,7 @@ fn link_watcher(hs: Arc<Headset>, bridge: Arc<Bridge>, kick: mpsc::Receiver<()>)
             bridge.on_link(info.clone(), hid);
             last = Some(info.clone());
         }
+        bridge.on_bluez_battery(info.as_ref().and_then(|i| i.bt_battery).filter(|_| !hid));
         let want = info.and_then(|i| i.buds);
         if buds.as_ref().map(|(a, _)| a) != want.as_ref().map(|(a, _)| a) {
             if buds.take().is_some() {
@@ -640,7 +656,9 @@ fn main() -> Result<(), slint::PlatformError> {
         Arc::new(Bridge {
             win: w.as_weak(),
             tray: Mutex::new(None),
-            alerter: Mutex::new(LowBatteryAlerter::new(&cfg.borrow().alerts.thresholds)),
+            alerts: Mutex::new(DeviceAlerts::new(&cfg.borrow().alerts.thresholds)),
+            batteries: Mutex::new(battery::Sources::default()),
+            model: Mutex::new(None),
             on_connect: Box::new(move || {
                 let _ = tx.lock().unwrap().send(Job::Connected);
             }),
@@ -660,7 +678,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (ui_tx, ui_rx) = mpsc::channel();
     UI.with(|u| *u.borrow_mut() = Some((w.as_weak(), ui_rx)));
     use ksni::blocking::TrayMethods;
-    let tray = Tray { state: State::NoDongle, battery: None, charging: false, link: None, name: None, buds: Buds::default(), wheel: None, warn: warn_t, crit: crit_t, text: cfg.borrow().display.tray_battery_text, ui: ui_tx };
+    let tray = Tray { state: State::NoDongle, battery: None, link: None, name: None, wheel: None, warn: warn_t, crit: crit_t, text: cfg.borrow().display.tray_battery_text, ui: ui_tx };
     match tray.spawn() {
         Ok(h) => *bridge.tray.lock().unwrap() = Some(h),
         Err(e) => warn!("no system tray ({e}); showing the window"),
@@ -826,7 +844,7 @@ fn main() -> Result<(), slint::PlatformError> {
         w.on_alerts_changed(move |warn_v, crit_v| {
             let t = vec![warn_v.clamp(0, 100) as u8, crit_v.clamp(0, 100) as u8];
             let (wt, ct) = thresholds(&t);
-            bridge.alerter.lock().unwrap().set_thresholds(&t);
+            bridge.alerts.lock().unwrap().set_thresholds(&t);
             bridge.tray(move |tr| {
                 tr.warn = wt;
                 tr.crit = ct;
