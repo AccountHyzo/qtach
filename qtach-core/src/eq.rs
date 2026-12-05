@@ -156,6 +156,82 @@ pub fn describe(e: &Eq) -> String {
     lines.join("\n")
 }
 
+// ---- universal EQ model (every model with an EQ) ---------------------------------------------
+
+/// What a model's EQ looks like, so one UI can draw any of them: real band frequencies, the
+/// device's gain range and step, and its built-in presets.
+#[derive(Debug, PartialEq)]
+pub struct EqSpec {
+    pub bands_hz: &'static [f64],
+    pub gain_min: f64,
+    pub gain_max: f64,
+    /// Smallest change the device (or its app) makes, in dB.
+    pub step: f64,
+    /// Built-in presets, in the device's order (labels as shown).
+    pub presets: &'static [&'static str],
+    /// Bands can be set freely; otherwise the curve is read-only and only presets apply.
+    pub custom: bool,
+}
+
+/// Quantum 650: QuantumENGINE's 10 bands, whole dB, -12..+12.
+pub const SPEC_650: EqSpec = EqSpec {
+    bands_hz: &FREQUENCIES,
+    gain_min: GAIN_MIN as f64,
+    gain_max: GAIN_MAX as f64,
+    step: 1.0,
+    presets: &["FLAT", "BASS BOOST"],
+    custom: true,
+};
+
+impl EqSpec {
+    /// Short band label for a slider: "31", "125", "1K", "16K".
+    pub fn band_label(&self, i: usize) -> String {
+        let f = self.bands_hz.get(i).copied().unwrap_or(0.0);
+        if f >= 1000.0 {
+            format!("{}K", f / 1000.0)
+        } else {
+            format!("{f}")
+        }
+    }
+
+    /// `gain` clamped to the range and rounded to the step.
+    pub fn snap(&self, gain: f64) -> f64 {
+        let g = (gain / self.step).round() * self.step;
+        g.clamp(self.gain_min, self.gain_max)
+    }
+
+    /// Largest magnitude of the range, for a symmetric UI scale.
+    pub fn span(&self) -> f64 {
+        self.gain_min.abs().max(self.gain_max.abs())
+    }
+
+    pub fn preset_index(&self, name: &str) -> Option<usize> {
+        self.presets.iter().position(|p| p.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A model's current EQ in the universal shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EqState {
+    /// Index into `EqSpec::presets`; None for a custom (or unknown) curve.
+    pub preset: Option<usize>,
+    /// Shown name: the preset's, the custom curve's, or "" when unknown.
+    pub name: String,
+    /// dB, one per band; empty when the curve hasn't been read.
+    pub gains: Vec<f64>,
+}
+
+impl EqState {
+    /// A Quantum 650 curve.
+    pub fn from_650(e: &Eq) -> EqState {
+        let preset = match e.preset {
+            PRESET_FLAT | PRESET_BASS_BOOST => SPEC_650.preset_index(&e.name),
+            _ => None,
+        };
+        EqState { preset, name: e.name.clone(), gains: e.gains() }
+    }
+}
+
 // ---- parameters (0x0E02) ----------------------------------------------------------------------
 
 /// Parse 0x0E02 data, from a SET or from the headset's NOTIFY dump.
@@ -310,6 +386,20 @@ pub fn encode_coefficients(bands: &[Band]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_650() {
+        assert_eq!(SPEC_650.bands_hz.len(), 10);
+        assert_eq!((0..10).map(|i| SPEC_650.band_label(i)).collect::<Vec<_>>(),
+                   ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]);
+        assert_eq!(SPEC_650.snap(12.6), 12.0);
+        assert_eq!(SPEC_650.snap(-3.4), -3.0);
+        assert_eq!(SPEC_650.span(), 12.0);
+        let s = EqState::from_650(&bass_boost());
+        assert_eq!((s.preset, s.name.as_str()), (Some(1), "BASS BOOST"));
+        let c = EqState::from_650(&custom(&[1, 0, 0, 0, 0, 0, 0, 0, 0, -2], "mine").unwrap());
+        assert_eq!((c.preset, c.name.as_str(), c.gains[9]), (None, "MINE", -2.0));
+    }
 
     const VECTORS: &str = include_str!("../../tests/data/eq_vectors.json");
     const GAINS: [(&str, [i32; 10]); 7] = [

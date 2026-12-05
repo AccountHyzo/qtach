@@ -143,6 +143,15 @@ impl Model {
         }
     }
 
+    /// The EQ qtach can drive over `link`, in the universal shape (`eq::EqSpec`).
+    pub fn eq_spec(&self, link: Link) -> Option<&'static crate::eq::EqSpec> {
+        match self.control(link) {
+            Control::Hid650 => Some(&crate::eq::SPEC_650),
+            Control::BudsRfcomm(_) => Some(&crate::buds::EQ_SPEC),
+            Control::None => None,
+        }
+    }
+
     /// Why there are no controls over `link`, for the UI; "" when the HID session has them.
     pub fn note(&self, link: Link) -> &'static str {
         match self.control(link) {
@@ -182,6 +191,15 @@ mod tests {
         assert_eq!(WAVE_BEAM_2.note(Link::Bluetooth), NOTE_CHANNEL);
 
         assert_eq!(QUANTUM_400.caps(Link::Usb), Caps::NONE);
+
+        // the EQ caps agree with the spec
+        for m in MODELS {
+            for link in [Link::Dongle, Link::Usb, Link::Bluetooth] {
+                let (caps, spec) = (m.caps(link), m.eq_spec(link));
+                assert_eq!(caps.eq(), spec.is_some(), "{} {link:?}", m.id);
+                assert_eq!(caps.eq_custom, spec.is_some_and(|s| s.custom), "{} {link:?}", m.id);
+            }
+        }
         assert_eq!(QUANTUM_400.note(Link::Usb), NOTE_UNSUPPORTED);
     }
 }

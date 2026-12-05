@@ -111,6 +111,32 @@ impl EqPreset {
     }
 }
 
+/// The buds' EQ for the universal model: the JBL Headphones app's 10 bands, presets only for now
+/// (custom bands are decoded but qtach doesn't write them yet: docs/WAVE-BEAM-2.md).
+pub const EQ_SPEC: crate::eq::EqSpec = crate::eq::EqSpec {
+    bands_hz: &[32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0],
+    gain_min: -6.0,
+    gain_max: 6.0,
+    step: 0.5,
+    presets: &["OFF", "JAZZ", "VOCAL", "BASS", "CLUB", "STUDIO", "EXTREME BASS"], // EqPreset::ALL order
+    custom: false,
+};
+
+impl Buds {
+    /// The stored EQ in the universal shape; None until the buds have been read.
+    pub fn eq_state(&self) -> Option<crate::eq::EqState> {
+        if self.eq.is_none() && self.eq_gains.is_none() {
+            return None;
+        }
+        let preset = self.eq.and_then(|e| EqPreset::ALL.iter().position(|p| *p == e));
+        Some(crate::eq::EqState {
+            preset,
+            name: preset.map_or("CUSTOM", |i| EQ_SPEC.presets[i]).to_string(),
+            gains: self.eq_gains.map(|g| g.iter().map(|&v| v as f64 / 100.0).collect()).unwrap_or_default(),
+        })
+    }
+}
+
 /// Band gains of a stored EQ curve (key `0xEF00`): a 5-byte header, then 10 bands of
 /// `flags u16 | freq i32 | gain i32 | freq i32 | q i32`, all in hundredths (docs/WAVE-BEAM-2.md).
 pub fn decode_gains(curve: &[u8]) -> Option<[i16; 10]> {
@@ -548,6 +574,20 @@ fn connect(addr: [u8; 6], channel: u8) -> io::Result<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eq_spec_matches_the_presets() {
+        let labels: Vec<&str> = EqPreset::ALL.iter().map(|p| p.label()).collect();
+        assert_eq!(labels, EQ_SPEC.presets);
+        let mut b = Buds::default();
+        assert_eq!(b.eq_state(), None);
+        b.eq = Some(EqPreset::Club);
+        b.eq_gains = Some([150, 0, 0, 0, 0, 0, 0, 0, 0, -50]);
+        let s = b.eq_state().unwrap();
+        assert_eq!((s.preset, s.name.as_str(), s.gains[0], s.gains[9]), (Some(4), "CLUB", 1.5, -0.5));
+        assert_eq!(EQ_SPEC.snap(7.0), 6.0);
+        assert_eq!(EQ_SPEC.snap(1.3), 1.5);
+    }
+
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
