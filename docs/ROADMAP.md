@@ -4,15 +4,25 @@ Open work, roughly in order. Protocol details live in [PROTOCOL.md](PROTOCOL.md)
 
 ## Next
 
-### Model/transport abstraction
-The code is starting to need one before more headsets are added:
-- **Model table:** ID or Bluetooth name, display name, and capabilities (battery, EQ, sidetone,
-  ANC, per-bud battery).
-- **Transport trait:** HID now, BLE GATT or RFCOMM later.
+### Device parity: remaining pieces
+**Done 2026-12-05:**
+- **Model table** (`qtach-core/src/model.rs`): USB/Bluetooth matching, control per link, and
+  `Caps`. The window is driven by caps, not `link == "LINK"`.
+- **Unified battery** (`battery.rs`): one reading (single level or L/R buds, charging when known,
+  stale when the buds' channel is held elsewhere) from HID, BlueZ or the buds; the tray and window
+  read only that.
+- **Per-headset (and per-bud) low-battery alerts** (`alerts::DeviceAlerts`): the Wave Beam 2 and a
+  Bluetooth 650 now warn too.
+- **Universal EQ** (`eq::EqSpec` / `EqState`): one EQ page for every model, labels from the real
+  frequencies, ±range and step per model (650: ±12 dB in 1 dB, Wave Beam 2: ±6 dB in 0.5 dB).
 
-`USB_HEADSETS` (with its `controls` flag) and `BT_HEADSETS` (with `wired_controls`) in
-`qtach-core/src/link.rs` are a first step. Doing this before decoding more protocols keeps the
-tray UI driven by capabilities instead of `link == "LINK"` checks.
+Still open:
+- **Wave Beam 2 custom bands:** generate the `0x0E03` coefficients and the `0x0A01` stored-key
+  writes, then set `buds::EQ_SPEC.custom` (the page becomes editable by itself). Confirm the app's
+  real gain range and step first (±6 / 0.5 is assumed).
+- **Case battery** and earbud **charging state**: not seen on the channel yet.
+- **Transport trait:** HID now, RFCOMM for the buds; worth it once a third transport appears.
+- The CLI (`qtach battery`, `qtach eq`) still speaks only to the 650's HID session.
 
 ### JBL Quantum 400 (`0ecb:2039`, wired USB): decode the protocol
 Detected and shown as connected, with no controls yet.

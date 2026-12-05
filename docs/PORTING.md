@@ -12,6 +12,12 @@ sliders, settings switches, drag/minimise/close, tray click), low-battery notifi
 Install: `./install.sh --rust` (stops the Python tray, installs both binaries). Python stays the
 reference until the Rust tray has run for a while; then delete `src/qtach`.
 
+**2026-12-05, device parity:** the tray's window and icon are now driven by `model::Caps` and
+`battery::Battery`, and the EQ page by `eq::EqSpec` (one page for the 650 and the Wave Beam 2). 55
+tests. **Not yet checked by a person** (on top of the above): the reworked EQ page on the real 650
+(drag, presets, save/delete) and Wave Beam 2 (preset chips), the buds' low-battery alerts, and
+switching between headsets while the tray runs.
+
 Notes from the port: ksni must use `async-io` (Slint's own tray support already pulls ksni with it);
 the `Theme` global is exported from `app.slint`; zbus logs at info, so only qtach modules log at info.
 
