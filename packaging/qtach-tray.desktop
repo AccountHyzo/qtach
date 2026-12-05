@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=qtach
+Comment=Battery level for the JBL Quantum 650 Wireless
+Exec=qtach-tray
+Icon=qtach
+Terminal=false
+Categories=AudioVideo;Utility;
+X-KDE-autostart-after=panel

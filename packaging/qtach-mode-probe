@@ -1,0 +1,452 @@
+#!/usr/bin/python3 -IS
+"""EXPERIMENT: make the dongle come up in its dual (Game + Chat) layout on a cold plug on Linux.
+
+Hypothesis (docs/PROTOCOL.md, "USB audio modes"): the dongle picks dual or chat-only around the
+hand-off from its MediaTek bootloader (0e8d:0003, CDC-ACM, alive ~0.6 s). Windows (usbser.sys)
+talks to the bootloader like this, and Linux doesn't:
+
+    GET_LINE_CODING            -> 00c20100000008 (already 115200 8N1)
+    SET_CONTROL_LINE_STATE 0   (DTR/RTS low)
+    SET_LINE_CODING 115200 8N1
+    GET_LINE_CODING
+    bulk IN read on 0x81 and interrupt IN read on 0x84 left pending
+    SET_CONTROL_LINE_STATE 0, twice
+
+Linux's cdc_acm instead writes 9600 8N1 at probe time. So for one plug this helper:
+  1. keeps cdc_acm from loading (/run/modprobe.d, which is temporary, and unloads it if no ttyACM is open),
+  2. records usbmon text for all buses (iso traffic skipped) to the log,
+  3. watches /dev/bus/usb with inotify; when the bootloader appears it claims it through usbfs and
+     replays the Windows sequence (--mode windows), or only watches (--mode none),
+  4. reports whether 0ecb:2125 came up dual (6 interfaces) or chat-only (4), then cleans up.
+
+usage: sudo qtach-mode-probe [--mode windows|none] [--timeout 120] [--log FILE]
+Then unplug the dongle, wait ~5 s (cold power-off), and plug it back in.
+"""
+import argparse
+import ctypes
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+BOOT = (0x0E8D, 0x0003)
+DONGLE = (0x0ECB, 0x2125)
+BLACKLIST = "/run/modprobe.d/qtach-mode-probe.conf"
+USB_AUTOPROBE = "/sys/bus/usb/drivers_autoprobe"
+USBMON = "/sys/kernel/debug/usb/usbmon/0u"
+
+# usbfs ioctls (x86_64 sizes)
+USBDEVFS_CONTROL = 0xC0185500
+USBDEVFS_SETCONFIGURATION = 0x80045505
+USBDEVFS_RELEASEINTERFACE = 0x80045510
+USBDEVFS_SETINTERFACE = 0x80085504
+USBDEVFS_SUBMITURB = 0x8038550A
+USBDEVFS_DISCARDURB = 0x0000550B
+USBDEVFS_REAPURBNDELAY = 0x4008550D
+USBDEVFS_CLAIMINTERFACE = 0x8004550F
+USBDEVFS_DISCONNECT_CLAIM = 0x8108551B
+URB_INTERRUPT, URB_BULK = 1, 3
+
+log_file = None
+t0 = time.monotonic()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+
+
+def raw_ioctl(fd, req, ptr):
+    """ioctl with a real pointer. fcntl.ioctl copies its argument into a temporary buffer, and an
+    async URB must stay at one address until it's reaped."""
+    if libc.ioctl(fd, req, ptr) < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
+def log(msg: str) -> None:
+    t = time.time()
+    line = (time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t * 1e6) % 1000000:06d} "
+            f"+{time.monotonic() - t0:8.3f} {msg}")
+    print(line, flush=True)
+    log_file.write(line + "\n")
+    log_file.flush()
+
+
+class CtrlTransfer(ctypes.Structure):
+    _fields_ = [("bRequestType", ctypes.c_uint8), ("bRequest", ctypes.c_uint8),
+                ("wValue", ctypes.c_uint16), ("wIndex", ctypes.c_uint16),
+                ("wLength", ctypes.c_uint16), ("timeout", ctypes.c_uint32),
+                ("data", ctypes.c_void_p)]
+
+
+class Urb(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint8), ("endpoint", ctypes.c_uint8), ("status", ctypes.c_int),
+                ("flags", ctypes.c_uint), ("buffer", ctypes.c_void_p),
+                ("buffer_length", ctypes.c_int), ("actual_length", ctypes.c_int),
+                ("start_frame", ctypes.c_int), ("number_of_packets", ctypes.c_int),
+                ("error_count", ctypes.c_int), ("signr", ctypes.c_uint),
+                ("usercontext", ctypes.c_void_p)]
+
+
+assert ctypes.sizeof(CtrlTransfer) == 24 and ctypes.sizeof(Urb) == 56
+
+
+def ctrl(fd, rt, req, val, idx, data_or_len, label):
+    if isinstance(data_or_len, int):
+        buf = ctypes.create_string_buffer(max(data_or_len, 1))
+        length = data_or_len
+    else:
+        buf = ctypes.create_string_buffer(bytes(data_or_len), len(data_or_len))
+        length = len(data_or_len)
+    x = CtrlTransfer(rt, req, val, idx, length, 500, ctypes.addressof(buf) if length else None)
+    try:
+        n = fcntl.ioctl(fd, USBDEVFS_CONTROL, x)
+    except OSError as e:
+        log(f"  {label}: {e.strerror}")
+        return None
+    out = buf.raw[:n] if rt & 0x80 else b""
+    log(f"  {label}: ok {out.hex()}")
+    return out
+
+
+def claim(fd, ifnum):
+    try:
+        fcntl.ioctl(fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", ifnum))
+        log(f"  claimed if{ifnum}")
+    except OSError as e:
+        if e.errno != 16:  # EBUSY: a kernel driver has it
+            raise
+        dc = struct.pack("II256s", ifnum, 0, b"")
+        fcntl.ioctl(fd, USBDEVFS_DISCONNECT_CLAIM, dc)
+        log(f"  claimed if{ifnum} (kicked kernel driver)")
+
+
+def bootloader_handshake(path):
+    """Replay usbser.sys's sequence from captures_switch/20261201-111643 and hold the port open."""
+    fd = os.open(path, os.O_RDWR)
+    keep = []
+    try:
+        claim(fd, 0)
+        claim(fd, 1)
+        fcntl.ioctl(fd, USBDEVFS_SETINTERFACE, struct.pack("II", 1, 0))
+        log("  SET_INTERFACE if1 alt0: ok")
+        ctrl(fd, 0xA1, 0x21, 0, 0, 7, "GET_LINE_CODING")
+        ctrl(fd, 0x21, 0x22, 0, 0, b"", "SET_CONTROL_LINE_STATE 0")
+        ctrl(fd, 0x21, 0x20, 0, 0, bytes.fromhex("00c20100000008"), "SET_LINE_CODING 115200 8N1")
+        ctrl(fd, 0xA1, 0x21, 0, 0, 7, "GET_LINE_CODING")
+        for ep, typ, size in ((0x81, URB_BULK, 64), (0x84, URB_INTERRUPT, 16)):
+            buf = ctypes.create_string_buffer(size)
+            urb = Urb(type=typ, endpoint=ep, buffer=ctypes.addressof(buf), buffer_length=size)
+            try:
+                raw_ioctl(fd, USBDEVFS_SUBMITURB, ctypes.addressof(urb))
+                keep.append((buf, urb))
+                log(f"  IN read posted on ep{ep:02x}")
+            except OSError as e:
+                log(f"  IN read ep{ep:02x}: {e.strerror}")
+        ctrl(fd, 0x21, 0x22, 0, 0, b"", "SET_CONTROL_LINE_STATE 0")
+        ctrl(fd, 0x21, 0x22, 0, 0, b"", "SET_CONTROL_LINE_STATE 0")
+        # Hold the port open, as Windows does, until the bootloader goes away.
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            done = ctypes.c_void_p()
+            try:
+                raw_ioctl(fd, USBDEVFS_REAPURBNDELAY, ctypes.addressof(done))
+                for buf, urb in keep:
+                    if ctypes.addressof(urb) == done.value:
+                        log(f"  URB ep{urb.endpoint:02x} completed status={urb.status} "
+                            f"data={buf.raw[:urb.actual_length].hex()}")
+            except OSError as e:
+                if e.errno == 11:  # EAGAIN: nothing finished
+                    time.sleep(0.005)
+                    continue
+                log(f"  port closed: {e.strerror}")
+                break
+    finally:
+        os.close(fd)
+
+
+def vendor_report(cmd_hi_op: int, cmd: int) -> bytes:
+    """64-byte SET_REPORT 0x88 like QuantumService's: 88 00 dd <op> 00 01 00 02 00 <cmd> ... (cmd big-endian)."""
+    r = bytearray(64)
+    r[0:8] = bytes([0x88, 0x00, 0xDD, cmd_hi_op, 0x00, 0x01, 0x00, 0x02])
+    r[8:10] = cmd.to_bytes(2, "big")
+    return bytes(r)
+
+
+def ping_dongle(path, hold_s=4.0):
+    """Configure the dongle ourselves and talk to its vendor HID as fast as possible, like
+    QuantumService does at +262 ms on Windows. Returns the open fd (held, keepalive running)."""
+    t = time.monotonic()
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, USBDEVFS_SETCONFIGURATION, struct.pack("I", 1))
+        log("  SET_CONFIGURATION 1: ok")
+    except OSError as e:
+        log(f"  SET_CONFIGURATION: {e.strerror} (already configured?)")
+    claim(fd, 5)
+    buf = ctypes.create_string_buffer(64)
+    urb = Urb(type=URB_INTERRUPT, endpoint=0x82, buffer=ctypes.addressof(buf), buffer_length=64)
+
+    def post():
+        try:
+            raw_ioctl(fd, USBDEVFS_SUBMITURB, ctypes.addressof(urb))
+        except OSError as e:
+            log(f"  IN ep82: {e.strerror}")
+
+    def drain():
+        done = ctypes.c_void_p()
+        while True:
+            try:
+                raw_ioctl(fd, USBDEVFS_REAPURBNDELAY, ctypes.addressof(done))
+            except OSError:
+                return
+            log(f"  <- {buf.raw[:urb.actual_length][:16].hex()} (status {urb.status})")
+            post()
+
+    post()
+    for op, cmd in ((1, 0x003F), (1, 0x0003), (1, 0x0035), (4, 0x0043)):
+        ctrl(fd, 0x21, 0x09, 0x0388, 5, vendor_report(op, cmd), f"SET_REPORT 0x88 op{op} cmd {cmd:04x}")
+        time.sleep(0.02)
+        drain()
+    log(f"  first vendor command {1000 * (time.monotonic() - t):.0f} ms after the node opened")
+    end = time.monotonic() + hold_s
+    nxt = time.monotonic() + 1
+    while time.monotonic() < end:
+        drain()
+        if time.monotonic() >= nxt:
+            ctrl(fd, 0x21, 0x09, 0x0388, 5, vendor_report(4, 0x0043), "keepalive 0043")
+            nxt += 1
+        time.sleep(0.02)
+    return fd
+
+
+def sysfs_name(path):
+    bus, dev = int(path.split("/")[-2]), int(path.split("/")[-1])
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        try:
+            if int(open(f"{d}/busnum").read()) == bus and int(open(f"{d}/devnum").read()) == dev:
+                return os.path.basename(d)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def descriptor(path):
+    with open(path, "rb") as f:
+        d = f.read(18)
+    return int.from_bytes(d[8:10], "little"), int.from_bytes(d[10:12], "little")
+
+
+def layout_of(path):
+    """Number of interfaces of the dongle, from sysfs (busnum/devnum match the usbfs path)."""
+    bus, dev = int(path.split("/")[-2]), int(path.split("/")[-1])
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        try:
+            if (int(open(f"{d}/busnum").read()) == bus and int(open(f"{d}/devnum").read()) == dev):
+                return int(open(f"{d}/bNumInterfaces").read())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def usbmon_reader(stop):
+    try:
+        f = open(USBMON, "r")
+    except OSError as e:
+        log(f"usbmon unavailable: {e.strerror}")
+        return
+    os.set_blocking(f.fileno(), False)
+    out = open(log_file.name + ".usbmon", "w")
+    while not stop.is_set():
+        if not select.select([f], [], [], 0.2)[0]:
+            continue
+        for line in f.readlines():
+            if " Zi:" in line or " Zo:" in line:  # isochronous audio
+                continue
+            out.write(f"{time.monotonic() - t0:8.3f} {line}")
+        out.flush()
+    out.close()
+
+
+def main():
+    global log_file
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["windows", "none"], default="windows")
+    ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument("--quirks", default="",
+                    help="usbcore quirk letters for 0ecb:2125 during this plug, e.g. 'aid' "
+                         "(a: string length-first, i: no DEVICE_QUALIFIER, d: no config/intf strings)")
+    ap.add_argument("--ping", action="store_true",
+                    help="after the bootloader leaves, stop the kernel from configuring the dongle; "
+                         "configure it ourselves and send vendor HID commands within ms")
+    ap.add_argument("--hold-hid", action="store_true",
+                    help="keep hid-generic off the new HID device (no LED output report 0x2F at bind); "
+                         "if the dongle stays dual, bind it afterwards and check again")
+    ap.add_argument("--log", default=f"/run/qtach-mode-probe-{time.strftime('%Y%m%d-%H%M%S')}.log")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("needs root: sudo qtach-mode-probe")
+    log_file = open(a.log, "w")
+    log(f"mode={a.mode} log={a.log}")
+
+    os.makedirs(os.path.dirname(BLACKLIST), exist_ok=True)
+    with open(BLACKLIST, "w") as f:
+        f.write("# temporary, written by qtach-mode-probe\nblacklist cdc_acm\nblacklist option\n")
+    if glob.glob("/dev/ttyACM*"):
+        log("WARNING: a ttyACM device exists; cdc_acm stays loaded")
+    else:
+        subprocess.run(["modprobe", "-r", "cdc_acm"], stderr=subprocess.DEVNULL)
+    if not glob.glob("/dev/ttyUSB*"):
+        subprocess.run(["modprobe", "-r", "option"], stderr=subprocess.DEVNULL)
+    subprocess.run(["modprobe", "usbmon"])
+    if not os.path.exists(USBMON):
+        subprocess.run(["mount", "-t", "debugfs", "none", "/sys/kernel/debug"],
+                       stderr=subprocess.DEVNULL)
+    quirks_param = "/sys/module/usbcore/parameters/quirks"
+    old_quirks = open(quirks_param).read().strip()
+    if a.quirks:
+        entry = f"0ecb:2125:{a.quirks}"
+        open(quirks_param, "w").write(",".join(q for q in (old_quirks, entry) if q))
+        log(f"usbcore quirks = {open(quirks_param).read().strip()!r}")
+    hid_autoprobe = "/sys/bus/hid/drivers_autoprobe"
+    if a.hold_hid:
+        open(hid_autoprobe, "w").write("0")
+        log("hid drivers_autoprobe=0: nothing binds to new HID devices during the test")
+    stop = threading.Event()
+    mon = threading.Thread(target=usbmon_reader, args=(stop,), daemon=True)
+    mon.start()
+
+    ifd = libc.inotify_init1(os.O_NONBLOCK)
+    wds = {}
+    for b in glob.glob("/dev/bus/usb/*"):
+        wds[libc.inotify_add_watch(ifd, b.encode(), 0x100 | 0x200)] = b  # IN_CREATE | IN_DELETE
+    log("ready: unplug the dongle, wait ~5 s, plug it back in")
+    result = None
+    boot_seen = usb_held = False
+    dongle_path = None
+    dongle_seen = 0.0
+    end = time.monotonic() + a.timeout
+    try:
+        while time.monotonic() < end and result is None:
+            if dongle_path and time.monotonic() - dongle_seen > 4:
+                # The dongle settles within ~2.5 s on Linux; look at what stayed.
+                live = [p for p in glob.glob("/dev/bus/usb/*/*")
+                        if os.path.exists(p) and _is(p, DONGLE)]
+                n = layout_of(live[0]) if live else None
+                result = {6: "DUAL", 4: "CHAT-ONLY"}.get(n, f"unknown ({n} interfaces)")
+                log(f"layout after 4 s: {result}")
+                if a.hold_hid and n == 6:
+                    open(hid_autoprobe, "w").write("1")
+                    for h in glob.glob("/sys/bus/hid/devices/0003:0ECB:2125.*"):
+                        if not os.path.exists(f"{h}/driver"):
+                            log(f"binding {os.path.basename(h)} to hid-generic now")
+                            open("/sys/bus/hid/drivers_probe", "w").write(os.path.basename(h))
+                    time.sleep(3)
+                    live = [p for p in glob.glob("/dev/bus/usb/*/*")
+                            if os.path.exists(p) and _is(p, DONGLE)]
+                    n2 = layout_of(live[0]) if live else None
+                    result += " -> after hid-generic bind: " + {6: "DUAL", 4: "CHAT-ONLY"}.get(
+                        n2, f"unknown ({n2} interfaces)")
+                break
+            if not select.select([ifd], [], [], 0.2)[0]:
+                continue
+            buf = os.read(ifd, 4096)
+            i = 0
+            while i < len(buf):
+                wd, mask, _c, nlen = struct.unpack_from("iIII", buf, i)
+                name = buf[i + 16:i + 16 + nlen].rstrip(b"\0").decode()
+                i += 16 + nlen
+                path = os.path.join(wds.get(wd, "?"), name)
+                if mask & 0x200:
+                    log(f"gone {path}")
+                    if a.ping and boot_seen and not usb_held:
+                        open(USB_AUTOPROBE, "w").write("0")
+                        usb_held = True
+                        log("usb drivers_autoprobe=0 (kernel won't configure the dongle)")
+                    continue
+                try:
+                    vid, pid = descriptor(path)
+                except OSError as e:
+                    log(f"new {path}: {e.strerror}")
+                    continue
+                log(f"new {path} {vid:04x}:{pid:04x}")
+                if (vid, pid) == BOOT:
+                    boot_seen = True
+                if (vid, pid) == DONGLE and a.ping and usb_held:
+                    try:
+                        pfd = ping_dongle(path)
+                        n = layout_of(path)
+                        r1 = {6: "DUAL", 4: "CHAT-ONLY"}.get(n, f"{n} interfaces / gone")
+                        log(f"layout after ping + 4 s: {r1}")
+                        fcntl.ioctl(pfd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", 5))
+                        os.close(pfd)
+                        open(USB_AUTOPROBE, "w").write("1")
+                        usb_held = False
+                        name_ = sysfs_name(path)
+                        if name_:
+                            for itf in sorted(glob.glob(f"/sys/bus/usb/devices/{name_}:*")):
+                                open("/sys/bus/usb/drivers_probe", "w").write(os.path.basename(itf))
+                            log(f"bound kernel drivers to {name_} interfaces")
+                        time.sleep(3)
+                        live = [p for p in glob.glob("/dev/bus/usb/*/*")
+                                if os.path.exists(p) and _is(p, DONGLE)]
+                        n2 = layout_of(live[0]) if live else None
+                        result = r1 + " -> after kernel drivers: " + {6: "DUAL", 4: "CHAT-ONLY"}.get(
+                            n2, f"{n2} interfaces")
+                    except Exception as e:
+                        log(f"  ping failed: {e!r}")
+                    continue
+                if (vid, pid) == BOOT and a.mode == "windows":
+                    try:
+                        bootloader_handshake(path)
+                    except Exception as e:  # keep watching the dual phase no matter what
+                        log(f"  handshake failed: {e!r}")
+                elif (vid, pid) == DONGLE:
+                    n = layout_of(path)
+                    log(f"  dongle, {n} interfaces")
+                    dongle_path, dongle_seen = path, time.monotonic()
+    finally:
+        stop.set()
+        mon.join(timeout=1)
+        os.unlink(BLACKLIST)
+        if a.quirks:
+            open(quirks_param, "w").write(old_quirks if old_quirks else "\n")
+            log(f"usbcore quirks restored to {old_quirks!r}")
+        if open(USB_AUTOPROBE).read().strip() != "1":
+            open(USB_AUTOPROBE, "w").write("1")
+            log("usb drivers_autoprobe restored to 1")
+        for d in sorted(glob.glob("/sys/bus/usb/devices/*"), key=lambda x: ":" in x):
+            if not os.path.exists(f"{d}/driver"):
+                try:
+                    open("/sys/bus/usb/drivers_probe", "w").write(os.path.basename(d))
+                except OSError:
+                    pass
+        if a.hold_hid:
+            open(hid_autoprobe, "w").write("1")
+            for h in glob.glob("/sys/bus/hid/devices/*"):
+                if not os.path.exists(f"{h}/driver"):
+                    try:
+                        open("/sys/bus/hid/drivers_probe", "w").write(os.path.basename(h))
+                    except OSError:
+                        pass
+            log("hid drivers_autoprobe restored to 1")
+        log(f"RESULT: {result or 'no dongle seen (timeout)'}")
+        log("cdc_acm blacklist removed; usbmon log: " + log_file.name + ".usbmon")
+        uid, gid = int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
+        for p in (log_file.name, log_file.name + ".usbmon"):
+            if uid and os.path.exists(p):
+                os.chown(p, uid, gid)
+
+
+def _is(path, vidpid):
+    try:
+        return descriptor(path) == vidpid
+    except OSError:
+        return False
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+[package]
+name = "qtach-tray"
+description = "qtach tray icon and cyberpunk settings window (ksni + Slint)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qtach-core = { path = "../qtach-core" }
+slint = { version = "1.19", features = ["unstable-winit-030"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+log = "0.4"
+resvg = { version = "0.49", default-features = false } # already pulled in by Slint
+env_logger = { version = "0.11", default-features = false }
+
+[build-dependencies]
+slint-build = "1.19"

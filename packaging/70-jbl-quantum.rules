@@ -1,0 +1,3 @@
+# 2125 = USB dongle, 2126 = headset over its USB-C cable
+KERNEL=="hidraw*", ATTRS{idVendor}=="0ecb", ATTRS{idProduct}=="2125", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0ecb", ATTRS{idProduct}=="2126", TAG+="uaccess"

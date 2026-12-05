@@ -1,0 +1,3 @@
+# EXPERIMENT (see docs/PROTOCOL.md, "USB audio modes"): send Windows-style enumeration requests to
+# the dongle as soon as it appears. Remove this file once we know whether it works.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0ecb", ATTR{idProduct}=="2125", RUN+="/usr/local/libexec/qtach-msos-probe $env{DEVNAME}"

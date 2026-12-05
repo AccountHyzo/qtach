@@ -1,0 +1,285 @@
+// Neon cyan/magenta cyberpunk theme for qtach (docs/PORTING.md, "GUI").
+export global Theme {
+    out property <color> bg: #07070d;
+    out property <color> panel: #0d0f1a;
+    out property <color> cyan: #00f0ff;
+    out property <color> cyan-dim: #00f0ff40;
+    out property <color> magenta: #ff2bd6;
+    out property <color> amber: #ffb000;
+    out property <color> red: #ff3355;
+    out property <length> glow: 12px;
+    out property <string> font: "monospace";
+    in-out property <bool> scanlines: true;
+}
+
+// Panel with angled (clipped) top-left and bottom-right corners and a thin neon border.
+export component NeonPanel inherits Rectangle {
+    in property <string> title;
+    in property <color> accent: Theme.cyan;
+    min-height: 40px;
+    property <length> cut: 12px;
+    Path {
+        viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+        fill: Theme.panel;
+        stroke: root.accent;
+        stroke-width: 1px;
+        MoveTo { x: root.cut / 1px; y: 0; }
+        LineTo { x: root.width / 1px; y: 0; }
+        LineTo { x: root.width / 1px; y: (root.height - root.cut) / 1px; }
+        LineTo { x: (root.width - root.cut) / 1px; y: root.height / 1px; }
+        LineTo { x: 0; y: root.height / 1px; }
+        LineTo { x: 0; y: root.cut / 1px; }
+        Close { }
+    }
+    Text {
+        x: root.cut + 6px; y: 4px;
+        text: "◢ " + root.title;
+        color: root.accent;
+        font-family: Theme.font;
+        font-size: 11px;
+        letter-spacing: 2px;
+    }
+    @children
+}
+
+// Segmented bar (battery, sidetone): `value` of `segments` lit.
+export component Segments inherits HorizontalLayout {
+    in property <int> segments: 10;
+    in property <int> value;
+    in property <color> color: Theme.cyan;
+    spacing: 3px;
+    for i in root.segments: Rectangle {
+        width: 10px; height: 14px;
+        background: i < root.value ? root.color : Theme.cyan-dim.transparentize(0.6);
+        drop-shadow-color: i < root.value ? root.color.transparentize(0.4) : transparent;
+        drop-shadow-blur: i < root.value ? 8px : 0;
+        animate background { duration: 150ms; }
+    }
+}
+
+// Selectable chip (presets, sidetone levels).
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+    height: 22px;
+    min-width: txt.preferred-width + 16px;
+    border-width: 1px;
+    border-color: root.active ? Theme.magenta : Theme.cyan-dim;
+    background: root.active ? Theme.magenta.transparentize(0.8) : transparent;
+    drop-shadow-color: root.active ? Theme.magenta.transparentize(0.4) : transparent;
+    drop-shadow-blur: root.active ? Theme.glow : 0;
+    txt := Text {
+        text: root.label;
+        color: root.active ? Theme.magenta : Theme.cyan;
+        font-family: Theme.font; font-size: 11px; letter-spacing: 1px;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// Horizontal neon level (volumes, mic gain): 0..100, drag to change.
+export component Level inherits Rectangle {
+    in-out property <int> value;
+    in property <color> tint: Theme.cyan;
+    callback changed(int);
+    height: 14px;
+    Rectangle { y: parent.height / 2 - 1px; height: 2px; background: Theme.cyan-dim; }
+    Rectangle {
+        x: 0; y: parent.height / 2 - 2px; height: 4px;
+        width: parent.width * root.value / 100;
+        background: root.tint;
+        drop-shadow-color: root.tint.transparentize(0.3); drop-shadow-blur: 8px;
+        animate width { duration: 120ms; }
+    }
+    // handle
+    Rectangle {
+        width: 8px; height: 16px; y: (parent.height - self.height) / 2;
+        x: (parent.width - self.width) * root.value / 100;
+        background: Theme.bg;
+        border-width: 2px; border-color: Theme.cyan;
+        drop-shadow-color: Theme.cyan; drop-shadow-blur: ta.pressed || ta.has-hover ? 12px : 6px;
+        animate x { duration: 120ms; }
+    }
+    ta := TouchArea {
+        moved => { if (self.pressed) { root.value = max(0, min(100, round(self.mouse-x / root.width * 100))); root.changed(root.value); } }
+        clicked => { root.value = max(0, min(100, round(self.mouse-x / root.width * 100))); root.changed(root.value); }
+    }
+}
+
+// On/off switch.
+export component Toggle inherits Rectangle {
+    in-out property <bool> on;
+    callback toggled(bool);
+    width: 38px; height: 18px;
+    border-width: 1px;
+    border-color: root.on ? Theme.magenta : Theme.cyan-dim;
+    background: root.on ? Theme.magenta.transparentize(0.8) : transparent;
+    Rectangle {
+        width: 12px; height: 12px; y: 3px;
+        x: root.on ? parent.width - self.width - 3px : 3px;
+        background: root.on ? Theme.magenta : Theme.cyan-dim;
+        drop-shadow-color: root.on ? Theme.magenta : transparent; drop-shadow-blur: 8px;
+        animate x { duration: 120ms; }
+    }
+    TouchArea { clicked => { root.on = !root.on; root.toggled(root.on); } }
+}
+
+// Nav rail entry.
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> dim;   // page has nothing to show (no headset)
+    callback clicked;
+    height: 34px;
+    background: root.active ? Theme.magenta.transparentize(0.85) : ta.has-hover ? Theme.cyan-dim.transparentize(0.7) : transparent;
+    Rectangle {
+        x: 0; width: 3px;
+        background: root.active ? Theme.magenta : transparent;
+        drop-shadow-color: Theme.magenta; drop-shadow-blur: root.active ? 10px : 0;
+    }
+    Text {
+        x: 14px;
+        text: (root.active ? "▸ " : "  ") + root.label;
+        color: root.active ? Theme.magenta : root.dim ? Theme.cyan-dim : Theme.cyan;
+        font-family: Theme.font; font-size: 12px; letter-spacing: 2px;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Title-bar button (minimise / close).
+export component TitleButton inherits Rectangle {
+    in property <string> glyph;
+    in property <color> hover-color: Theme.cyan;
+    callback clicked;
+    width: 30px; height: 22px;
+    border-width: 1px;
+    border-color: ta.has-hover ? root.hover-color : Theme.cyan-dim;
+    background: ta.has-hover ? root.hover-color.transparentize(0.8) : transparent;
+    drop-shadow-color: ta.has-hover ? root.hover-color : transparent; drop-shadow-blur: 10px;
+    Text { text: root.glyph; color: ta.has-hover ? root.hover-color : Theme.cyan; font-size: 12px; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Neon dropdown (saved EQ curves). The list opens in a popup under the button.
+export component Dropdown inherits Rectangle {
+    in property <[string]> items;
+    in property <int> builtin-count: 0;   // the first N items are built-in: tagged, divider after them
+    in-out property <string> current;
+    callback picked(string);
+    height: 24px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.magenta : Theme.cyan-dim;
+    background: Theme.bg;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 8px;
+        Text { text: root.current; color: Theme.cyan; font-family: Theme.font; font-size: 11px; vertical-alignment: center; }
+        Rectangle { }
+        Text { text: "▾"; color: Theme.magenta; font-size: 11px; vertical-alignment: center; }
+    }
+    ta := TouchArea { clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0; y: root.height + 2px; width: root.width;
+        Rectangle {
+            background: Theme.panel;
+            border-width: 1px; border-color: Theme.magenta;
+            drop-shadow-color: Theme.magenta.transparentize(0.5); drop-shadow-blur: 12px;
+            VerticalLayout {
+                padding: 3px;
+                for item[i] in root.items: Rectangle {
+                    height: i == root.builtin-count - 1 ? 27px : 22px;
+                    background: it.has-hover ? Theme.magenta.transparentize(0.8) : transparent;
+                    Text {
+                        x: 6px; y: 0; height: 22px;
+                        text: (item == root.current ? "▸ " : "  ") + item;
+                        color: item == root.current ? Theme.magenta : Theme.cyan;
+                        font-family: Theme.font; font-size: 11px; vertical-alignment: center;
+                    }
+                    if i < root.builtin-count: Text {
+                        x: parent.width - self.width - 6px; y: 0; height: 22px;
+                        text: "BUILT-IN"; color: Theme.cyan-dim.transparentize(-0.5);
+                        font-family: Theme.font; font-size: 8px; vertical-alignment: center;
+                    }
+                    if i == root.builtin-count - 1: Rectangle {
+                        y: parent.height - 3px; height: 1px; x: 4px; width: parent.width - 8px;
+                        background: Theme.cyan-dim;
+                    }
+                    it := TouchArea { clicked => { root.current = item; root.picked(item); } }
+                }
+            }
+        }
+    }
+}
+
+// Faint background grid.
+export component Grid inherits Rectangle {
+    in property <length> step: 24px;
+    in property <color> line: #00f0ff0c;
+    for i in round(root.width / root.step): Rectangle { x: i * root.step; width: 1px; background: root.line; }
+    for j in round(root.height / root.step): Rectangle { y: j * root.step; height: 1px; background: root.line; }
+}
+
+// Animated mirrored bar "waveform". Fake motion for now; `level` (0..1) will come from
+// PipeWire peak levels of the Game/Chat/Mic nodes in the real app (0 = flat line).
+// Cheap on purpose: a 25 fps Timer instead of animation-tick() (which redraws every frame),
+// and no per-bar drop shadow (a blur that changes size every frame is the expensive part).
+export component Wave inherits Rectangle {
+    in property <color> tint: Theme.cyan;
+    in property <float> level: 0.7;
+    in property <float> speed: 1.0;
+    in property <int> bars: 28;
+    in property <float> seed: 0;
+    in property <bool> running: true;
+    property <float> t;
+    Timer {
+        interval: 40ms;
+        running: root.running && root.level > 0;
+        triggered => { root.t += 40 * root.speed; }
+    }
+    Rectangle { y: parent.height / 2; height: 1px; background: root.tint.transparentize(0.6); }
+    for i in root.bars: Rectangle {
+        property <float> a: abs(sin((root.t * 0.21 + i * 23 + root.seed * 50) * 1deg)
+                              * cos((root.t * 0.13 + i * 41 + root.seed * 90) * 1deg))
+                          * (0.35 + 0.65 * abs(sin((root.t * 0.05 + i * 9) * 1deg)));
+        width: max(1px, root.width / root.bars - 3px);
+        x: i * root.width / root.bars;
+        height: max(1px, root.height * root.level * self.a);
+        y: (root.height - self.height) / 2;
+        background: root.tint;
+        opacity: 0.4 + 0.6 * self.a;
+    }
+}
+
+// Settings row: switch + title + one-line hint.
+export component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> hint;
+    in-out property <bool> on;
+    callback toggled(bool);
+    spacing: 12px;
+    alignment: start;
+    VerticalLayout { alignment: center; Toggle { on <=> root.on; toggled(v) => { root.toggled(v); } } }
+    VerticalLayout {
+        alignment: center; spacing: 2px;
+        Text { text: root.title; color: Theme.cyan; font-family: Theme.font; font-size: 11px; letter-spacing: 1px; }
+        if root.hint != "": Text { text: root.hint; color: Theme.cyan-dim.transparentize(-0.5); font-family: Theme.font; font-size: 9px; }
+    }
+}
+
+// Single-line neon text field.
+export component NeonInput inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    callback accepted(string);
+    height: 24px;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.magenta : Theme.cyan-dim;
+    background: Theme.bg;
+    ti := TextInput {
+        x: 8px; width: parent.width - 16px;
+        color: Theme.cyan; font-family: Theme.font; font-size: 11px;
+        vertical-alignment: center; single-line: true;
+        selection-background-color: Theme.magenta.transparentize(0.5);
+        accepted => { root.accepted(self.text); }
+    }
+    public function grab-focus() { ti.focus(); }
+}

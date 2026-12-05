@@ -1,0 +1,7 @@
+# JBL Quantum 650 Wireless: the headset reports its mic-mute *state* as Telephony Phone Mute,
+# which Linux turns into KEY_MICMUTE held down for as long as the mic is muted. Desktops treat
+# that as a toggle key (KDE re-fires it while held: the "mute spam"). Turn the key off;
+# qtach-tray syncs the PipeWire mic mute from the headset instead (src/qtach/micsync.py).
+evdev:input:b0003v0ECBp2125*
+evdev:input:b0003v0ECBp2126*
+ KEYBOARD_KEY_b002f=reserved

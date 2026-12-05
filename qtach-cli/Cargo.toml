@@ -1,0 +1,17 @@
+[package]
+name = "qtach-cli"
+description = "qtach command line: battery, info, sidetone, EQ, raw access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qtach"
+path = "src/main.rs"
+
+[dependencies]
+qtach-core = { path = "../qtach-core" }
+clap = { version = "4", features = ["derive"] }
+env_logger = { version = "0.11", default-features = false }
+log = "0.4"
+libc = "0.2"

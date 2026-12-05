@@ -1,0 +1,22 @@
+[project]
+name = "qtach"
+version = "0.1.0"
+description = "Linux support for the JBL Quantum 650 Wireless headset"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+tray = ["PyQt6"]
+
+[project.scripts]
+qtach = "qtach.cli:main"
+
+[project.gui-scripts]
+qtach-tray = "qtach.tray:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
