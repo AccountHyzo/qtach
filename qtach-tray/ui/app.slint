@@ -5,15 +5,20 @@
 export { Theme } from "theme.slint";
 import { Theme, NeonPanel, Segments, Chip, Level, Toggle, NavItem, TitleButton, Dropdown, Grid, Wave, SettingRow, NeonInput } from "theme.slint";
 
-// Vertical EQ band: -12..+12 dB, whole steps, drag to change.
+// Vertical EQ band for any model: the scale is ±span dB (the model's range), values snap to `step`.
+// Read-only (`editable: false`) for models whose bands qtach can't set: presets only.
 component EqBand inherits VerticalLayout {
     in property <string> label;
-    in-out property <int> gain;
-    callback changed(int);
+    in-out property <float> gain;
+    in property <float> span: 12;
+    in property <float> step: 1;
+    in property <bool> editable: true;
+    callback changed(float);
+    property <float> shown: max(-root.span, min(root.span, root.gain));
     spacing: 4px;
     alignment: center;
     Text {
-        text: (root.gain > 0 ? "+" : "") + root.gain;
+        text: root.gain == 0 ? "0" : (root.gain > 0 ? "+" : "") + (root.step < 1 ? round(root.gain * 10) / 10 : round(root.gain));
         color: root.gain == 0 ? Theme.cyan : Theme.magenta;
         font-family: Theme.font; font-size: 10px;
         horizontal-alignment: center;
@@ -24,63 +29,29 @@ component EqBand inherits VerticalLayout {
         Rectangle { y: parent.height / 2; height: 1px; background: Theme.cyan-dim; }
         Rectangle {
             x: parent.width / 2 - 2px; width: 4px;
-            y: root.gain >= 0 ? parent.height / 2 - parent.height / 2 * root.gain / 12 : parent.height / 2;
-            height: parent.height / 2 * abs(root.gain) / 12;
+            y: root.shown >= 0 ? parent.height / 2 - parent.height / 2 * root.shown / root.span : parent.height / 2;
+            height: parent.height / 2 * abs(root.shown) / root.span;
             background: Theme.magenta;
             drop-shadow-color: Theme.magenta.transparentize(0.3);
             drop-shadow-blur: 8px;
             animate y, height { duration: 120ms; }
         }
-        Rectangle {
+        if root.editable: Rectangle {
             width: 18px; height: 8px; x: 0;
-            y: parent.height / 2 - parent.height / 2 * root.gain / 12 - 4px;
+            y: parent.height / 2 - parent.height / 2 * root.shown / root.span - 4px;
             background: Theme.bg;
             border-width: 2px; border-color: Theme.cyan;
             drop-shadow-color: Theme.cyan; drop-shadow-blur: 10px;
             animate y { duration: 120ms; }
         }
-        TouchArea {
+        if root.editable: TouchArea {
             moved => {
                 if (self.pressed) {
-                    root.gain = max(-12, min(12, round(12 - self.mouse-y / track.height * 24)));
+                    root.gain = max(-root.span, min(root.span,
+                        round((root.span - self.mouse-y / track.height * 2 * root.span) / root.step) * root.step));
                     root.changed(root.gain);
                 }
             }
-        }
-    }
-    Text {
-        text: root.label;
-        color: Theme.cyan;
-        font-family: Theme.font; font-size: 9px;
-        horizontal-alignment: center;
-    }
-}
-
-// Read-only EQ band for the earbuds: -6..+6 dB, half-dB values.
-component EqBar inherits VerticalLayout {
-    in property <string> label;
-    in property <float> gain;
-    property <float> range: 6;
-    spacing: 4px;
-    alignment: center;
-    Text {
-        text: root.gain == 0 ? "0" : (root.gain > 0 ? "+" : "") + round(root.gain * 10) / 10;
-        color: root.gain == 0 ? Theme.cyan : Theme.magenta;
-        font-family: Theme.font; font-size: 10px;
-        horizontal-alignment: center;
-    }
-    Rectangle {
-        width: 18px; height: 110px;
-        Rectangle { x: parent.width / 2 - 1px; width: 2px; background: Theme.cyan-dim; }
-        Rectangle { y: parent.height / 2; height: 1px; background: Theme.cyan-dim; }
-        Rectangle {
-            x: parent.width / 2 - 3px; width: 6px;
-            y: root.gain >= 0 ? parent.height / 2 - parent.height / 2 * min(root.gain, root.range) / root.range : parent.height / 2;
-            height: parent.height / 2 * min(abs(root.gain), root.range) / root.range;
-            background: Theme.magenta;
-            drop-shadow-color: Theme.magenta.transparentize(0.3);
-            drop-shadow-blur: 8px;
-            animate y, height { duration: 200ms; }
         }
     }
     Text {
@@ -131,26 +102,30 @@ export component AppWindow inherits Window {
     in property <string> link: "LINK";        // HID session: LINK / HEADSET OFF / NO CONNECTION
     in property <string> link-via: "2.4 GHz · DONGLE"; // 2.4 GHz · DONGLE / USB · CABLE / BLUETOOTH / ""
     in property <bool> charging: false;
-    in property <bool> battery-known: true;
+    in property <bool> battery-known: true;   // one level known (not per bud)
+    in property <string> battery-text: "82%"; // whatever reports it: "82%", "L 80% R 90%", "" unknown
+    in property <bool> battery-stale: false;  // the source stopped updating (buds held by another device)
+    // What the connected model offers over this link (qtach-core model::Caps), from Rust.
+    in property <bool> cap-battery-lr: false;
+    in property <bool> cap-anc: false;
+    in property <bool> cap-sidetone: true;
+    in property <bool> cap-mic: true;
+    in property <bool> cap-game-chat: true;
+    in property <bool> cap-eq: true;
     in property <int> bud-left: -1;           // earbuds: per-bud battery, -1 = unknown
     in property <int> bud-right: -1;
     in property <bool> anc-available: false;  // earbuds with their control channel open
     in-out property <int> anc: -1;
     // True wireless buds with per-bud battery: PWR shows R / L instead of the bar.
     in property <bool> buds-taken: false;     // another device holds the buds' control channel
-    property <bool> per-bud: root.anc-available || root.buds-taken || root.bud-left >= 0 || root.bud-right >= 0;
+    property <bool> per-bud: root.cap-battery-lr || root.bud-left >= 0 || root.bud-right >= 0;
+    // The model's control channel is open: the HID session, or the earbuds' RFCOMM channel.
+    property <bool> controls-online: root.link == "LINK" || root.anc-available;
     property <string> taken-note: "CONTROLLED BY ANOTHER DEVICE · THE BUDS ALLOW ONE AT A TIME · DISCONNECT THE PHONE TO USE QTACH";
     in property <bool> has-game-chat: false;
-    // Earbuds' EQ presets, in EqPreset::ALL order; -1 = unknown or a custom curve.
-    in-out property <int> buds-eq: -1;
-    in property <[float]> buds-gains: [];   // stored curve, dB; empty until read
-    property <[string]> buds-bands: ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
-    property <[string]> buds-eq-names: ["OFF", "JAZZ", "VOCAL", "BASS", "CLUB", "STUDIO", "EXTREME BASS"];  // a Quantum's Game/Chat outputs exist in PipeWire
-    in-out property <int> vol-buds: 0;        // earbuds: their one Bluetooth output            // 0 off, 1 noise cancelling, 2 talkthru, 3 ambient; -1 unknown    // false for wired headsets, and Bluetooth without a level
+    in-out property <int> vol-buds: 0;        // earbuds: their one Bluetooth output
     // A headset is there: HID session up, or the cable/Bluetooth link seen without one.
     property <bool> connected: root.link == "LINK" || root.link-via != "";
-    // The HID session can read and change settings (battery, wheel, EQ, sidetone, mic).
-    property <bool> controls: root.link == "LINK";
     in property <string> no-controls-note: "CONTROLS NOT SUPPORTED FOR THIS HEADSET YET"; // per model, from Rust
     in property <int> wheel: 62;              // 0 Game .. 100 Chat
     in-out property <int> vol-game: 100;
@@ -161,10 +136,17 @@ export component AppWindow inherits Window {
     in-out property <int> sidetone: 1;        // 0 off, 1 low, 2 medium, 3 high
     in-out property <bool> mute-sync: true;
     in-out property <bool> tray-text: false;
+    // EQ, the same for every model (qtach-core eq::EqSpec / EqState): band labels from the real
+    // frequencies, a ±eq-span dB scale, values in eq-step steps.
     in-out property <string> eq-name: "GAMING";
-    in-out property <[int]> gains: [4, 3, 1, 0, 0, 0, 0, 2, 2, 0];
-    in property <[string]> bands: ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
-    // QuantumENGINE's built-ins first (eq-builtin-count of them), then the user's saved curves (config)
+    in-out property <[float]> eq-gains: [4, 3, 1, 0, 0, 0, 0, 2, 2, 0];  // dB; empty until read
+    in property <[string]> eq-bands: ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
+    in property <float> eq-span: 12;
+    in property <float> eq-step: 1;
+    in property <bool> eq-custom: true;       // bands editable, saved curves; else presets only
+    in property <[string]> eq-presets: ["FLAT", "BASS BOOST"]; // the model's built-ins
+    in-out property <int> eq-preset: -1;      // index into eq-presets; -1 custom or unknown
+    // Custom-EQ models: the built-ins first (eq-builtin-count of them), then the user's saved curves (config)
     in property <[string]> eq-all: ["FLAT", "BASS BOOST", "GAMING", "CALLS", "MUSIC", "FPS"];
     in property <int> eq-builtin-count: 2;
     in property <bool> eq-is-builtin: root.eq-name == "FLAT" || root.eq-name == "BASS BOOST";
@@ -177,13 +159,13 @@ export component AppWindow inherits Window {
     callback start-drag(length, length);    // pointer position in the window
     callback minimize();
     callback close-window();
-    callback eq-changed(int, int);
+    callback eq-changed(int, float);
     callback eq-picked(string);
     callback eq-save(string);
     callback eq-delete(string);
     callback sidetone-picked(int);
     callback anc-picked(int);
-    callback buds-eq-picked(int);
+    callback eq-preset-picked(int);           // presets-only models: index into eq-presets
     callback volume-changed(string, int);     // role, percent
     callback alerts-changed(int, int);        // warn, crit
     callback setting-changed(string, bool);   // key, value
@@ -239,8 +221,8 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: !root.connected ? "● NO CONNECTION"
-                        : root.link != "LINK" ? "● " + root.link-via + (root.battery-known ? "   " + root.battery + "%" : "")
-                        : "● LINK   " + root.battery + "%" + (root.charging ? " ⚡" : "");
+                        : "● " + (root.link == "LINK" ? "LINK" : root.link-via)
+                          + (root.battery-text != "" ? "   " + root.battery-text : "") + (root.charging ? " ⚡" : "");
                     color: root.connected ? Theme.cyan : Theme.red;
                     font-size: 11px; vertical-alignment: center;
                 }
@@ -319,13 +301,13 @@ export component AppWindow inherits Window {
                                     Text { text: "R"; color: Theme.cyan-dim; font-size: 10px; vertical-alignment: center; }
                                     Text {
                                         text: root.bud-right >= 0 ? root.bud-right + "%" : "–";
-                                        color: root.bud-right < 0 ? Theme.cyan-dim : root.bud-right <= root.alert-crit ? Theme.red : root.bud-right <= root.alert-warn ? Theme.amber : Theme.cyan;
+                                        color: root.bud-right < 0 || root.battery-stale ? Theme.cyan-dim : root.bud-right <= root.alert-crit ? Theme.red : root.bud-right <= root.alert-warn ? Theme.amber : Theme.cyan;
                                         font-size: 13px; vertical-alignment: center; width: 48px;
                                     }
                                     Text { text: "L"; color: Theme.cyan-dim; font-size: 10px; vertical-alignment: center; }
                                     Text {
                                         text: root.bud-left >= 0 ? root.bud-left + "%" : "–";
-                                        color: root.bud-left < 0 ? Theme.cyan-dim : root.bud-left <= root.alert-crit ? Theme.red : root.bud-left <= root.alert-warn ? Theme.amber : Theme.cyan;
+                                        color: root.bud-left < 0 || root.battery-stale ? Theme.cyan-dim : root.bud-left <= root.alert-crit ? Theme.red : root.bud-left <= root.alert-warn ? Theme.amber : Theme.cyan;
                                         font-size: 13px; vertical-alignment: center;
                                     }
                                 }
@@ -338,7 +320,7 @@ export component AppWindow inherits Window {
                                     }
                                     Text { text: root.battery + "%" + (root.charging ? " ⚡" : ""); color: root.charging ? Theme.amber : Theme.cyan; font-size: 13px; vertical-alignment: center; }
                                 }
-                                if root.controls: HorizontalLayout {
+                                if root.cap-game-chat: HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "MIX"; color: Theme.cyan; font-size: 10px; width: 40px; vertical-alignment: center; }
                                     Text { text: "GAME"; color: Theme.cyan; font-size: 9px; vertical-alignment: center; }
@@ -364,21 +346,16 @@ export component AppWindow inherits Window {
                                         font-size: 13px; vertical-alignment: center;
                                     }
                                 }
-                                if root.per-bud: HorizontalLayout {
+                                if root.cap-eq: HorizontalLayout {
                                     spacing: 10px;
                                     Text { text: "EQ"; color: Theme.cyan; font-size: 10px; width: 40px; vertical-alignment: center; }
-                                    Text { text: root.buds-eq >= 0 ? root.buds-eq-names[root.buds-eq] : "–"; color: Theme.magenta; font-size: 13px; vertical-alignment: center; }
-                                }
-                                if root.controls: HorizontalLayout {
-                                    spacing: 10px;
-                                    Text { text: "EQ"; color: Theme.cyan; font-size: 10px; width: 40px; vertical-alignment: center; }
-                                    Text { text: root.eq-name; color: Theme.magenta; font-size: 13px; vertical-alignment: center; }
+                                    Text { text: root.eq-name != "" ? root.eq-name : "–"; color: Theme.magenta; font-size: 13px; vertical-alignment: center; }
                                 }
                             }
                         }
                         NeonPanel {
-                            title: root.anc-available && !root.controls ? "ANC" : "MIC"; accent: Theme.magenta; height: 168px; width: (parent.width - 10px) / 2;
-                            if !root.controls && root.anc-available: VerticalLayout {
+                            title: root.cap-anc ? "ANC" : "MIC"; accent: Theme.magenta; height: 168px; width: (parent.width - 10px) / 2;
+                            if root.cap-anc && root.controls-online: VerticalLayout {
                                 padding-left: 14px; padding-right: 14px; padding-top: 30px; spacing: 12px;
                                 alignment: start;
                                 Text { text: "NOISE CONTROL"; color: Theme.cyan; font-size: 10px; }
@@ -400,7 +377,7 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                             }
-                            if !root.controls && !root.anc-available: VerticalLayout {
+                            if !root.controls-online || (!root.cap-anc && !root.cap-mic): VerticalLayout {
                                 padding-left: 14px; padding-right: 14px; padding-top: 30px;
                                 alignment: center;
                                 Text {
@@ -409,7 +386,7 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap; horizontal-alignment: center;
                                 }
                             }
-                            if root.controls: VerticalLayout {
+                            if root.cap-mic && root.controls-online: VerticalLayout {
                                 padding-left: 14px; padding-right: 14px; padding-top: 30px; spacing: 12px;
                                 alignment: start;
                                 HorizontalLayout {
@@ -417,8 +394,8 @@ export component AppWindow inherits Window {
                                     Text { text: root.mic-text; color: root.mic-color; font-size: 15px; vertical-alignment: center; }
                                     Wave { height: 22px; tint: root.mic-color; level: root.mic-muted || !root.mic-present ? 0 : 0.8; speed: 1.3; seed: 2; bars: 20; running: root.animate; }
                                 }
-                                Text { text: "SIDETONE"; color: Theme.cyan; font-size: 10px; }
-                                HorizontalLayout {
+                                if root.cap-sidetone: Text { text: "SIDETONE"; color: Theme.cyan; font-size: 10px; }
+                                if root.cap-sidetone: HorizontalLayout {
                                     spacing: 4px;
                                     alignment: start;
                                     Chip { label: "OFF"; active: root.sidetone == 0; clicked => { root.sidetone = 0; root.sidetone-picked(0); } }
@@ -456,77 +433,42 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // EQ: earbuds get the app's presets
-                if root.buds-taken && !root.anc-available && !root.controls && root.page == 1: Rectangle {
+                // EQ: no EQ for this model or link
+                if root.connected && !root.cap-eq && root.page == 1: Rectangle {
+                    Rectangle {
+                        width: 420px; height: 44px;
+                        background: Theme.bg;
+                        border-width: 1px; border-color: Theme.cyan-dim;
+                        Text {
+                            width: parent.width - 20px;
+                            text: root.no-controls-note;
+                            color: Theme.cyan-dim; font-size: 11px; letter-spacing: 1px;
+                            wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                }
+                // EQ: the model has one, but its control channel isn't open (yet, or another device holds it)
+                if root.connected && root.cap-eq && !root.controls-online && root.page == 1: Rectangle {
                     Rectangle {
                         width: 420px; height: 56px;
                         background: Theme.bg;
                         border-width: 1px; border-color: Theme.cyan-dim;
                         Text {
                             width: parent.width - 20px;
-                            text: root.taken-note; color: Theme.cyan-dim; font-size: 10px; letter-spacing: 1px;
+                            text: root.buds-taken ? root.taken-note : root.no-controls-note;
+                            color: Theme.cyan-dim; font-size: 10px; letter-spacing: 1px;
                             wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
                         }
                     }
                 }
-                if root.per-bud && !root.buds-taken && !root.controls && root.page == 1: VerticalLayout {
-                    padding: 14px; spacing: 10px;
-                    alignment: start;
-                    NeonPanel {
-                        title: "PRESETS"; height: 120px;
-                        VerticalLayout {
-                            padding-left: 14px; padding-right: 14px; padding-top: 30px; spacing: 8px;
-                            alignment: start;
-                            HorizontalLayout {
-                                spacing: 4px; alignment: start;
-                                for name[i] in root.buds-eq-names: Chip {
-                                    label: name; active: root.buds-eq == i;
-                                    clicked => { root.buds-eq = i; root.buds-eq-picked(i); }
-                                }
-                            }
-                            Text {
-                                text: root.buds-eq < 0 ? "CURRENT EQ: CUSTOM OR UNKNOWN" : "TAKES ABOUT 2 S · SAME DATA AS THE JBL APP";
-                                color: Theme.cyan-dim; font-size: 9px; letter-spacing: 1px;
-                            }
-                        }
-                    }
-                    NeonPanel {
-                        title: "EQ CURVE // " + (root.buds-eq >= 0 ? root.buds-eq-names[root.buds-eq] : "CUSTOM") + " · READ FROM THE BUDS";
-                        accent: Theme.magenta; height: 200px;
-                        if root.buds-gains.length == 0: Text {
-                            text: "NOT READ YET"; color: Theme.cyan-dim; font-size: 10px; letter-spacing: 2px;
-                            horizontal-alignment: center; vertical-alignment: center;
-                        }
-                        if root.buds-gains.length > 0: VerticalLayout {
-                            padding: 14px; padding-top: 30px;
-                            HorizontalLayout {
-                                alignment: space-between;
-                                for g[i] in root.buds-gains: EqBar { label: root.buds-bands[i]; gain: g; }
-                            }
-                        }
-                    }
-                }
 
-                // EQ: nothing to show without controls
-                if root.connected && !root.controls && !root.per-bud && root.page == 1: Rectangle {
-                    Rectangle {
-                        width: 420px; height: 44px;
-                        background: Theme.bg;
-                        border-width: 1px; border-color: Theme.cyan-dim;
-                        Text {
-                            text: root.no-controls-note;
-                            color: Theme.cyan-dim; font-size: 11px; letter-spacing: 1px;
-                            horizontal-alignment: center; vertical-alignment: center;
-                        }
-                    }
-                }
-
-                // EQ
-                if root.controls && root.page == 1: VerticalLayout {
+                // EQ: one page for every model
+                if root.connected && root.cap-eq && root.controls-online && root.page == 1: VerticalLayout {
                     padding: 14px; spacing: 10px;
                     NeonPanel {
-                        title: "PRESETS"; height: 64px;
-                        HorizontalLayout {
+                        title: "PRESETS"; height: root.eq-custom ? 64px : 120px;
+                        // custom-EQ models: built-ins + saved curves in one dropdown
+                        if root.eq-custom: HorizontalLayout {
                             padding-left: 14px; padding-right: 14px; padding-top: 28px; spacing: 6px;
                             Dropdown {
                                 width: 220px;
@@ -547,17 +489,41 @@ export component AppWindow inherits Window {
                             if root.saving: Chip { label: "OK"; clicked => { root.saving = false; root.eq-save(root.save-name); } }
                             if root.saving: Chip { label: "✕"; clicked => { root.saving = false; } }
                         }
+                        // presets-only models: the device's own presets as chips
+                        if !root.eq-custom: VerticalLayout {
+                            padding-left: 14px; padding-right: 14px; padding-top: 30px; spacing: 8px;
+                            alignment: start;
+                            HorizontalLayout {
+                                spacing: 4px; alignment: start;
+                                for name[i] in root.eq-presets: Chip {
+                                    label: name; active: root.eq-preset == i;
+                                    clicked => { root.eq-preset = i; root.eq-preset-picked(i); }
+                                }
+                            }
+                            Text {
+                                text: root.eq-preset < 0 ? "CURRENT EQ: CUSTOM OR UNKNOWN" : "TAKES ABOUT 2 S · SAME DATA AS THE JBL APP";
+                                color: Theme.cyan-dim; font-size: 9px; letter-spacing: 1px;
+                            }
+                        }
                     }
                     NeonPanel {
-                        title: "EQ CURVE // " + root.eq-name;
+                        title: "EQ CURVE // " + (root.eq-name != "" ? root.eq-name : "–")
+                            + " · ±" + root.eq-span + " DB" + (root.eq-custom ? "" : " · READ ONLY");
                         accent: Theme.magenta;
-                        VerticalLayout {
+                        if root.eq-gains.length == 0: Text {
+                            text: "NOT READ YET"; color: Theme.cyan-dim; font-size: 10px; letter-spacing: 2px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        if root.eq-gains.length > 0: VerticalLayout {
                             padding: 14px; padding-top: 30px;
                             HorizontalLayout {
                                 alignment: space-between;
-                                for g[i] in root.gains: EqBand {
-                                    label: root.bands[i];
+                                for g[i] in root.eq-gains: EqBand {
+                                    label: i < root.eq-bands.length ? root.eq-bands[i] : "";
                                     gain: g;
+                                    span: root.eq-span;
+                                    step: root.eq-step;
+                                    editable: root.eq-custom;
                                     changed(v) => { root.eq-changed(i, v); }
                                 }
                             }

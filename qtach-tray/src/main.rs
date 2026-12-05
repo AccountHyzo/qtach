@@ -209,6 +209,9 @@ struct Bridge {
     batteries: Mutex<battery::Sources>,
     /// The model the link watcher sees (for alerts from BlueZ and the buds).
     model: Mutex<Option<&'static model::Model>>,
+    /// Which model the EQ page's curve came from (`Model::id`), so a link change to another
+    /// model clears it instead of showing the last one's curve under the new labels.
+    eq_from: Mutex<Option<&'static str>>,
     on_connect: Box<dyn Fn() + Send + Sync>,
     /// Wakes the link thread so the LINK row follows a state change right away.
     link_kick: Mutex<mpsc::Sender<()>>,
@@ -299,6 +302,7 @@ impl Listener for Bridge {
             }
             Some(eq::PARAMS) if f.op == Op::Notify as u8 => {
                 if let Ok(e) = eq::parse_params(&data) {
+                    *self.eq_from.lock().unwrap() = Some(model::QUANTUM_650.id);
                     self.ui(move |w| show_eq(&w, &e));
                 }
             }
@@ -307,9 +311,29 @@ impl Listener for Bridge {
     }
 }
 
+/// A Quantum 650 curve on the EQ page.
 fn show_eq(w: &AppWindow, e: &eq::Eq) {
-    w.set_eq_name(e.name.clone().into());
-    w.set_gains(ModelRc::new(VecModel::from(e.int_gains())));
+    show_eq_state(w, Some(&eq::EqState::from_650(e)));
+}
+
+/// The current curve, any model; None = not read (clears the page).
+fn show_eq_state(w: &AppWindow, s: Option<&eq::EqState>) {
+    w.set_eq_name(s.map_or(String::new(), |s| s.name.clone()).into());
+    w.set_eq_preset(s.and_then(|s| s.preset).map_or(-1, |i| i as i32));
+    let gains: Vec<f32> = s.map(|s| s.gains.iter().map(|g| *g as f32).collect()).unwrap_or_default();
+    w.set_eq_gains(ModelRc::new(VecModel::from(gains)));
+}
+
+/// The EQ page's shape for the connected model: band labels, scale, step, presets.
+fn show_eq_spec(w: &AppWindow, spec: Option<&eq::EqSpec>) {
+    let Some(spec) = spec else { return }; // the page isn't shown (cap-eq false)
+    let bands: Vec<SharedString> = (0..spec.bands_hz.len()).map(|i| spec.band_label(i).into()).collect();
+    w.set_eq_bands(ModelRc::new(VecModel::from(bands)));
+    w.set_eq_span(spec.span() as f32);
+    w.set_eq_step(spec.step as f32);
+    w.set_eq_custom(spec.custom);
+    let presets: Vec<SharedString> = spec.presets.iter().map(|p| SharedString::from(*p)).collect();
+    w.set_eq_presets(ModelRc::new(VecModel::from(presets)));
 }
 
 fn eq_list(curves: &Curves) -> ModelRc<SharedString> {
@@ -363,6 +387,7 @@ fn worker(hs: Arc<Headset>, win: slint::Weak<AppWindow>, bridge: Arc<Bridge>, rx
                     }
                     match hs.read_eq() {
                         Ok(e) => {
+                            *bridge.eq_from.lock().unwrap() = Some(model::QUANTUM_650.id);
                             let _ = win.upgrade_in_event_loop(move |w| show_eq(&w, &e));
                         }
                         Err(e) => warn!("read EQ: {e}"),
@@ -427,6 +452,13 @@ impl Bridge {
         self.ui(move |w| {
             let level = current.and_then(|b| b.lowest());
             let (left, right) = current.and_then(|b| b.per_bud()).unwrap_or((None, None));
+            let text = match current {
+                Some(b) if b.per_bud().is_some() => b.describe(),
+                Some(_) => level.map_or(String::new(), |p| format!("{p}%")),
+                None => String::new(),
+            };
+            w.set_battery_text(text.into());
+            w.set_battery_stale(current.is_some_and(|b| b.stale));
             w.set_battery(level.map_or(0, i32::from));
             w.set_battery_known(level.is_some() && current.is_some_and(|b| b.per_bud().is_none()));
             w.set_charging(current.is_some_and(|b| b.is_charging()));
@@ -453,11 +485,32 @@ impl Bridge {
             self.set_name(info.as_ref().and_then(|i| i.name.clone()));
         }
         *self.model.lock().unwrap() = info.as_ref().map(|i| i.model);
+        // Another model's curve doesn't belong under this one's bands.
+        let new_eq = info.as_ref().filter(|i| i.caps().eq()).map(|i| i.model.id);
+        let clear_eq = {
+            let mut from = self.eq_from.lock().unwrap();
+            let clear = from.is_some() && *from != new_eq;
+            if clear {
+                *from = None;
+            }
+            clear
+        };
         let ui_info = info.clone();
         self.tray(move |t| t.link = info);
         self.ui(move |w| {
             w.set_link_via(ui_info.as_ref().map_or("", |i| i.link.label()).into());
             w.set_no_controls_note(ui_info.as_ref().map_or("", |i| i.note()).into());
+            let caps = ui_info.as_ref().map(|i| i.caps()).unwrap_or_default();
+            w.set_cap_battery_lr(caps.battery_lr);
+            w.set_cap_anc(caps.anc);
+            w.set_cap_sidetone(caps.sidetone);
+            w.set_cap_mic(caps.mic);
+            w.set_cap_game_chat(caps.game_chat);
+            w.set_cap_eq(caps.eq());
+            show_eq_spec(&w, ui_info.as_ref().and_then(|i| i.model.eq_spec(i.link)));
+            if clear_eq {
+                show_eq_state(&w, None);
+            }
         });
     }
 
@@ -483,14 +536,18 @@ impl Bridge {
         if changed {
             self.battery_changed(b);
         }
+        // The EQ page shows the buds' curve only while they're the connected model.
+        let ours = self.model.lock().unwrap().is_some_and(|m| matches!(m.bt_control, model::Control::BudsRfcomm(_)));
+        let eq_state = buds.eq_state();
+        if ours && eq_state.is_some() {
+            *self.eq_from.lock().unwrap() = self.model.lock().unwrap().map(|m| m.id);
+            let s = eq_state.clone();
+            self.ui(move |w| show_eq_state(&w, s.as_ref()));
+        }
         self.ui(move |w| {
             w.set_anc_available(buds.online);
             w.set_buds_taken(buds.taken);
             w.set_anc(buds.anc.and_then(|a| Anc::ALL.iter().position(|x| *x == a)).map_or(-1, |i| i as i32));
-            w.set_buds_gains(ModelRc::new(VecModel::from(
-                buds.eq_gains.map(|g| g.iter().map(|&v| v as f32 / 100.0).collect::<Vec<f32>>()).unwrap_or_default(),
-            )));
-            w.set_buds_eq(buds.eq.and_then(|e| EqPreset::ALL.iter().position(|x| *x == e)).map_or(-1, |i| i as i32));
         });
     }
 
@@ -635,7 +692,9 @@ fn main() -> Result<(), slint::PlatformError> {
         w.set_eq_all(eq_list(&curves.borrow()));
         w.set_eq_builtin_count(eq::presets().len() as i32);
         w.set_eq_name("".into());
-        w.set_gains(ModelRc::new(VecModel::from(vec![0; 10])));
+        w.set_eq_preset(-1);
+        w.set_eq_gains(ModelRc::new(VecModel::from(Vec::<f32>::new())));
+        show_eq_spec(&w, Some(&eq::SPEC_650));
     }
 
     // headset session
@@ -659,6 +718,7 @@ fn main() -> Result<(), slint::PlatformError> {
             alerts: Mutex::new(DeviceAlerts::new(&cfg.borrow().alerts.thresholds)),
             batteries: Mutex::new(battery::Sources::default()),
             model: Mutex::new(None),
+            eq_from: Mutex::new(None),
             on_connect: Box::new(move || {
                 let _ = tx.lock().unwrap().send(Job::Connected);
             }),
@@ -743,7 +803,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, tx, timer) = (w.as_weak(), job_tx.clone(), eq_timer.clone());
         w.on_eq_changed(move |i, v| {
             let Some(w) = weak.upgrade() else { return };
-            let gains = w.get_gains();
+            let gains = w.get_eq_gains();
+            if (i as usize) >= gains.row_count() {
+                return;
+            }
             gains.set_row_data(i as usize, v);
             // editing a built-in makes it a custom curve
             if eq::preset(&w.get_eq_name()).is_some() || w.get_eq_name().is_empty() {
@@ -752,7 +815,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let (weak, tx) = (weak.clone(), tx.clone());
             timer.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || {
                 let Some(w) = weak.upgrade() else { return };
-                let gains: Vec<i32> = w.get_gains().iter().collect();
+                let gains: Vec<i32> = w.get_eq_gains().iter().map(|g| g.round() as i32).collect();
                 match eq::custom(&gains, &w.get_eq_name()) {
                     Ok(e) => {
                         let _ = tx.send(Job::Eq(e));
@@ -778,7 +841,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, tx, curves) = (w.as_weak(), job_tx.clone(), curves.clone());
         w.on_eq_save(move |name| {
             let Some(w) = weak.upgrade() else { return };
-            let gains: Vec<i32> = w.get_gains().iter().collect();
+            let gains: Vec<i32> = w.get_eq_gains().iter().map(|g| g.round() as i32).collect();
+            if gains.len() != eq::FREQUENCIES.len() {
+                w.set_message("EQ: NOT READ YET".into());
+                return;
+            }
             let mut c = curves.borrow_mut();
             match c.put(name.trim(), &gains) {
                 Ok(saved) => {
@@ -819,7 +886,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = job_tx.clone();
-        w.on_buds_eq_picked(move |i| {
+        w.on_eq_preset_picked(move |i| {
             if let Some(p) = usize::try_from(i).ok().and_then(|i| EqPreset::ALL.get(i)) {
                 let _ = tx.send(Job::BudsEq(*p));
             }
